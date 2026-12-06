@@ -160,9 +160,54 @@ def do_visual(a):
     print(json.dumps(rep, indent=2))
 
 
+class _Enc(torch.nn.Module):
+    def __init__(self, net):
+        super().__init__()
+        self.net = net
+
+    def forward(self, img):
+        return self.net.encode_image(img)
+
+
+class _Dec(torch.nn.Module):
+    def __init__(self, net):
+        super().__init__()
+        self.net = net
+
+    def forward(self, x1, x2, x3, x4, x5, aud):
+        return self.net.decode_features(x1, x2, x3, x4, x5, aud)
+
+
+def do_visual_split(a):
+    """Encoder / decoder as two int8 models (jade_talker caches the encoder output per resource frame)."""
+    C.add_repo(a.repo)
+    net, _ = C.load_ckpt_model(a.ckpt)
+    d = np.load(a.calib)
+    img, aud = d["img"].astype(np.float32) / 255.0, d["aud"].astype(np.float32)
+    n_cal = int(len(img) * 0.75)
+    enc, dec = _Enc(net).eval(), _Dec(net).eval()
+    with torch.no_grad():
+        feats = [f.numpy() for f in enc(torch.from_numpy(img))]
+    z = torch.zeros(1, 6, C.IMAGE, C.IMAGE)
+    with torch.no_grad():
+        zf = enc(z)
+    e32 = convert(enc, (z,), os.path.join(a.out_dir, "visual_encoder_fp32.tflite"))
+    d32 = convert(dec, (*zf, torch.zeros(1, 4 * C.HALF_WINDOW, aud.shape[-1])),
+                  os.path.join(a.out_dir, "visual_decoder_fp32.tflite"))
+    eq = quantize_int8(e32, [(img[i:i + 1],) for i in range(n_cal)], os.path.join(a.out_dir, "visual_encoder_int8.tflite"))
+    dq = quantize_int8(d32, [tuple(f[i:i + 1] for f in feats) + (aud[i:i + 1],) for i in range(n_cal)],
+                       os.path.join(a.out_dir, "visual_decoder_int8.tflite"))
+    rep = {"encoder": census(eq), "decoder": census(dq)}
+    if not a.keep_fp32:
+        os.remove(e32)
+        os.remove(d32)
+    C.write_json(os.path.join(a.out_dir, "visual_split_report.json"), rep)
+    print(json.dumps(rep, indent=2))
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=["audio", "visual"])
+    ap.add_argument("what", choices=["audio", "visual", "visual_split"])
     ap.add_argument("--out_dir", required=True)
     ap.add_argument("--threads", type=int, default=os.cpu_count())
     ap.add_argument("--keep_fp32", action="store_true")
@@ -176,7 +221,7 @@ def main():
     a = ap.parse_args()
     os.makedirs(a.out_dir, exist_ok=True)
     torch.set_num_threads(a.threads)
-    (do_audio if a.what == "audio" else do_visual)(a)
+    {"audio": do_audio, "visual": do_visual, "visual_split": do_visual_split}[a.what](a)
 
 
 if __name__ == "__main__":
