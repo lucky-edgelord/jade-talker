@@ -29,3 +29,13 @@ Test clip: FeatherTalk's demo video, left half (Chinese news anchor), 60 s @25 f
   talker (Talker/Session: streaming, silence cache, idle(), render()).
   training/litert_export.py gained `visual_split` (encoder/decoder int8 models).
   NOT yet verified: split export, runtime parity vs training/lite_engine.py, benchmarks.
+- 2026-12-06 (end of session 1): CPU epoch of train_ddp works; visual int8 export 374/374 int8
+  ops, PSNR 36 dB vs float, 13 ms/frame. Runtime verified vs notebook lite_engine: <=1 level
+  (rounding) after fixing end-of-audio token trimming. Benchmarks in README (bench/parity_and_speed.py).
+  Worker-pool (1 interpreter per core) = biggest CPU win (9.5 vs 13 ms). split encoder cache:
+  7.8 ms but approx (extra int8 rounding) -> opt-in. Streaming smoke test: 54 fps end-to-end.
+  Rust: not used — previous project measured cv2/numpy faster for this glue; compose is 1 ms.
+  NOT verified (no GPU here): TorchVisual / CUDA graphs path, GPU delegate.
+  NEXT ideas: narrower visual net (retrain, width 0.5) for ~3x fewer FLOPs; batch-B LiteRT export;
+  lower-latency audio windows (core 25 / right 25) quality check; fixed-reference option quality;
+  test on real English TTS + a real training run on Kaggle; tests/ folder (parity script -> pytest).

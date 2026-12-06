@@ -22,19 +22,31 @@ from .lite import LiteRunner
 class LiteVisual:
     backend = "litert"
 
-    def __init__(self, bundle_dir, cfg, resources, threads=None, gpu=False, cache_mb=512):
+    def __init__(self, bundle_dir, cfg, resources, threads=None, gpu=False, cache_mb=512, workers=None,
+                 split=False):
+        """workers: number of interpreters rendering different frames in parallel (default: one per
+        core, 1 thread each — measured 1.35x the throughput of one 2-thread interpreter on 2 cores).
+        split: cache the encoder output per resource frame (~17% faster on CPU, but adds one extra
+        int8 rounding: mean ~1.5 / max ~24 levels vs the single model). Exact on the torch backend."""
+        from concurrent.futures import ThreadPoolExecutor
+
         self.res = resources
-        self.split = "visual_decoder" in cfg
+        threads = threads or os.cpu_count() or 1
+        self.workers = max(1, workers or threads)
+        per = max(1, threads // self.workers)
+        self.split = split and "visual_decoder" in cfg
         if self.split:
             self.enc = LiteRunner(os.path.join(bundle_dir, cfg["visual_encoder"]), threads, gpu)
-            self.dec = LiteRunner(os.path.join(bundle_dir, cfg["visual_decoder"]), threads, gpu)
+            self.decs = [LiteRunner(os.path.join(bundle_dir, cfg["visual_decoder"]), per, gpu)
+                         for _ in range(self.workers)]
+            self.dec = self.decs[0]
             img_name = self.enc.in_names[0]
             self.aud_name = self.dec.in_names[-1]
             self.feat_names = self.dec.in_names[:-1]
             self.out = self.dec
-            per = sum(int(np.prod(v.shape)) * v.dtype.itemsize for v in self.enc(
+            per_b = sum(int(np.prod(v.shape)) * v.dtype.itemsize for v in self.enc(
                 self.enc.quantize(img_name, np.zeros((1, 6, IMAGE, IMAGE), np.float32))))
-            self.cache_frames = max(1, int(cache_mb * 2**20 // per))
+            self.cache_frames = max(1, int(cache_mb * 2**20 // per_b))
             # encoder int8 outputs -> decoder int8 inputs (different calibrated scales): LUT per tensor
             from .lite import requant_lut
 
@@ -43,10 +55,13 @@ class LiteVisual:
             self.cache: OrderedDict = OrderedDict()
             src = self.enc
         else:
-            self.net = LiteRunner(os.path.join(bundle_dir, cfg["visual_model"]), threads, gpu)
+            self.nets = [LiteRunner(os.path.join(bundle_dir, cfg["visual_model"]), per, gpu)
+                         for _ in range(self.workers)]
+            self.net = self.nets[0]
             img_name, self.aud_name = self.net.in_names
             self.out = self.net
             src = self.net
+        self.pool = ThreadPoolExecutor(self.workers) if self.workers > 1 else None
         # uint8 pixel -> model input code, as a 256-entry table; inputs pre-quantised per frame
         lut = src.quantize(img_name, np.arange(256, dtype=np.float32) / 255.0)
         self.inputs_q = lut[resources.inputs_u8]
@@ -93,14 +108,28 @@ class LiteVisual:
 
     def predict(self, idx_list, aud_q):
         """aud_q: (B,40,768) already in the visual model's audio input dtype."""
-        outs = []
-        for i, a in zip(idx_list, aud_q):
+        idx_list = [int(i) for i in idx_list]
+        if self.split:  # encoder cache filled serially (cheap, shared)
+            feats = [self._encode(i) for i in idx_list]
+        runners = self.decs if self.split else self.nets
+
+        def run(w, ks):
+            r = runners[w]
             if self.split:
-                y = self.dec(*self._encode(int(i)), a[None])
-            else:
-                y = self.net(self.inputs_q[int(i)][None], a[None])
-            outs.append(y)
-        return self._to_u8(np.concatenate(outs))
+                return [np.array(r(*feats[k], aud_q[k][None])) for k in ks]
+            return [np.array(r(self.inputs_q[idx_list[k]][None], aud_q[k][None])) for k in ks]
+
+        n = len(idx_list)
+        if self.pool is None or n == 1:
+            ys = run(0, range(n))
+        else:
+            parts = [list(range(w, n, self.workers)) for w in range(self.workers)]
+            res = list(self.pool.map(run, range(self.workers), parts))
+            ys = [None] * n
+            for ks, outs in zip(parts, res):
+                for k, y in zip(ks, outs):
+                    ys[k] = y
+        return self._to_u8(np.concatenate(ys))
 
 
 class TorchVisual:

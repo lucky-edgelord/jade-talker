@@ -58,7 +58,8 @@ class AudioEncoder:
 class Talker:
     def __init__(self, bundle_dir: str, backend: str = "auto", threads: Optional[int] = None, device=None,
                  reference="self", silence_db: Optional[float] = -50.0, stream_core_tokens: int = 50,
-                 stream_right_tokens: int = 50, cache_mb: int = 512, gpu_delegate: bool = False, cache_dir=None):
+                 stream_right_tokens: int = 50, cache_mb: int = 512, gpu_delegate: bool = False, cache_dir=None,
+                 workers: Optional[int] = None, split: bool = False):
         self.dir = bundle_dir
         self.cfg = json.load(open(os.path.join(bundle_dir, "config.json")))
         self.threads = threads or os.cpu_count() or 1
@@ -79,7 +80,7 @@ class Talker:
                                       self.res, device=device)
             self.lut = None
         else:
-            self.visual = LiteVisual(bundle_dir, self.cfg, self.res, self.threads, gpu_delegate, cache_mb)
+            self.visual = LiteVisual(bundle_dir, self.cfg, self.res, self.threads, gpu_delegate, cache_mb, workers, split)
             self.lut = requant_lut(self.audio.m, self.audio.m.out_name, self.visual.out, self.visual.aud_name)
         self.backend = backend
         self.core, self.right = stream_core_tokens, stream_right_tokens
@@ -273,10 +274,16 @@ class Session:
     # -- stage 2: tokens -> frames
     def _emit(self, final=False):
         with self._lock:
-            toks = np.concatenate(self.tokens) if self.tokens else np.zeros((0, 1), np.int8)
+            if not self.tokens:
+                return []
+            toks = np.concatenate(self.tokens)
             rms = np.concatenate(self.rms) if self.rms else np.zeros(0, np.float32)
             self.tokens, self.rms = [toks], [rms]
             total = self.total
+        if total is not None:  # tokens past the end of the audio come from zero padding: drop them
+            total = 2 * (total // 2)  # whole frames only, like stitch_windows
+            toks = toks[: max(total - self.tok0, 0)]
+            rms = rms[: max(total - self.tok0, 0)]
         avail = self.tok0 + len(toks)
         n_frames_total = (total // 2) if (final and total is not None) else None
         ids = []
